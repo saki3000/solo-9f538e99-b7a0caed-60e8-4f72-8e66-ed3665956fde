@@ -1,0 +1,57 @@
+PASS  GET /healthz 200
+PASS  GET /docs serves Swagger UI
+PASS  vendored Swagger bundle served offline
+PASS  vendored Swagger CSS served
+PASS  OpenAPI exposes POST /api/v1/chain/plan
+PASS  fixture generation with OpenSSL
+PASS  A/B share subject DN
+PASS  A/B share identical public key
+PASS  A/B are distinct DER certificates (cross signatures differ)
+PASS  A/B have different issuers
+PASS  oracle: a common chain exists for cross set
+PASS  cross request HTTP 200
+PASS  cross status = common_chain_found
+PASS  API common chain is byte-optimal vs brute-force OpenSSL oracle
+PASS  API chain within cap
+PASS  reported size equals sum of selected DER bytes
+PASS  returned chain independently OpenSSL-OK for legacy-terminals
+PASS  returned chain independently OpenSSL-OK for new-terminals
+PASS  API group_results[legacy-terminals].verification.ok
+PASS  API used -attime/-purpose/-verify_hostname for legacy-terminals
+PASS  API group_results[new-terminals].verification.ok
+PASS  API used -attime/-purpose/-verify_hostname for new-terminals
+PASS  optimal common chain uses a root-bridge cross certificate
+PASS  search stats reported
+PASS  oracle: NO common chain for A/B-only set
+PASS  oracle: legacy-terminals standalone solution exists
+PASS  oracle: new-terminals standalone solution exists
+PASS  nocommon request HTTP 200
+PASS  nocommon status = no_common_chain
+PASS  nocommon returns plans for both groups
+PASS  legacy-terminals: individually_configurable=true
+PASS  legacy-terminals: standalone size matches oracle minimum
+PASS  legacy-terminals: returned standalone chain independently verifies
+PASS  legacy-terminals: plan verification.ok
+PASS  legacy-terminals: fits shared cap
+PASS  new-terminals: individually_configurable=true
+PASS  new-terminals: standalone size matches oracle minimum
+PASS  new-terminals: returned standalone chain independently verifies
+PASS  new-terminals: plan verification.ok
+PASS  new-terminals: fits shared cap
+PASS  tight-cap request HTTP 200
+PASS  tight cap -> no_common_chain
+PASS  tight cap: legacy-terminals still individually configurable within 1838B
+PASS  tight cap: new-terminals still individually configurable within 1838B
+PASS  future-time request HTTP 200
+PASS  future activation -> no_common_chain
+PASS  future activation: OpenSSL expiry error surfaced
+PASS  future activation: no group configurable
+PASS  wrong-domain request HTTP 200
+PASS  wrong domain -> no_common_chain
+PASS  wrong domain: OpenSSL hostname mismatch surfaced
+PASS  13 candidates rejected with 422
+PASS  garbage leaf PEM rejected with 400 INVALID_PEM
+PASS  empty groups rejected with 422
+PASS  invalid activation time rejected with 400
+
+55 passed, 0 failed

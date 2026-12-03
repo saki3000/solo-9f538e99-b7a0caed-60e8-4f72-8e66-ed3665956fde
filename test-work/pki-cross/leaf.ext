@@ -1,0 +1,5 @@
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:gsb-example.test
+authorityKeyIdentifier = keyid
