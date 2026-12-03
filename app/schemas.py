@@ -190,3 +190,95 @@ class PlanResponse(BaseModel):
     group_standalone_minimums: list[GroupPlanDTO] = []
     search: SearchStatsDTO
     notes: list[str] = []
+
+
+# ---------------------------------------------------------------------------
+# OCSP stapling
+# ---------------------------------------------------------------------------
+
+
+class OcspSubmitRequest(BaseModel):
+    leaf_certificate: str = Field(
+        min_length=1,
+        description=(
+            "PEM-encoded leaf (server) certificate the staple is for — exactly "
+            "one certificate, the same one the gateway deploys in its chain."
+        ),
+    )
+    issuer_certificate: str = Field(
+        min_length=1,
+        description=(
+            "PEM-encoded certificate of the leaf's DIRECT issuing CA — exactly "
+            "one certificate. The leaf's issuance relationship, the OCSP CertID "
+            "and the OCSP response signature are all checked against it."
+        ),
+    )
+    ocsp_response_der: str = Field(
+        min_length=1,
+        max_length=200_000,
+        description=(
+            "Base64 (standard alphabet, whitespace tolerated) of the DER-encoded "
+            "OCSP response. It must be successful, contain exactly one "
+            "SingleResponse for this leaf, be signed by the direct CA, and "
+            "satisfy thisUpdate <= now < nextUpdate (nextUpdate is mandatory)."
+        ),
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "leaf_certificate": "-----BEGIN CERTIFICATE-----\nMIIB...(leaf PEM)...\n-----END CERTIFICATE-----",
+                    "issuer_certificate": "-----BEGIN CERTIFICATE-----\nMIIB...(direct issuing CA PEM)...\n-----END CERTIFICATE-----",
+                    "ocsp_response_der": "MIIB...(base64 of the DER OCSP response)...",
+                }
+            ]
+        }
+    }
+
+
+class OcspVerificationDTO(BaseModel):
+    response_status: str
+    single_response_count: int
+    leaf_issued_by_ca: bool
+    certid_matches: bool
+    ca_signature_valid: bool
+    this_update_reached: bool
+    next_update_in_future: bool
+    certid_hash_algorithm: str
+    signature_algorithm: str
+    embedded_certificates: int
+    verified_at: str
+
+
+class OcspRecordDTO(BaseModel):
+    leaf_sha256: str
+    leaf_subject: str
+    leaf_issuer: str
+    leaf_serial_number: str
+    issuer_subject: str
+    certificate_status: str
+    this_update: str
+    this_update_epoch: int
+    next_update: str
+    next_update_epoch: int
+    produced_at: str | None = None
+    responder_id: str | None = None
+    revocation_time: str | None = None
+    revocation_reason: str | None = None
+    ocsp_der_sha256: str
+    ocsp_der_bytes: int
+    stored_at: str
+
+
+class OcspSubmitResponse(BaseModel):
+    leaf_sha256: str = Field(description="SHA-256 of the leaf DER; the gateway queries staples with this fingerprint.")
+    stored: bool = Field(
+        description=(
+            "true when the store changed (stored_new / replaced_with_newer); "
+            "false for an accepted byte-identical retransmission."
+        )
+    )
+    outcome: Literal["stored_new", "replaced_with_newer", "duplicate_identical"]
+    record: OcspRecordDTO
+    verification: OcspVerificationDTO

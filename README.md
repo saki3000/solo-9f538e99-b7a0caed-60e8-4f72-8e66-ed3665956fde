@@ -7,10 +7,19 @@ PEM 链**——相邻证书逐级签发、链中不附自签根——要求它�
 **OpenSSL** 核验通过，并返回其中 **DER 总字节最小**的链与大小；若不存在共同链，
 则逐组说明在同一限额内能否单独配成。
 
+此外，服务还内置 **OCSP 装订（stapling）收发台**：值班员离线提交叶证书、直签 CA
+的 PEM 与一份单证书 OCSP 响应（DER），服务核对**叶证签发关系、CertID、直签 CA
+签名**与 **thisUpdate/nextUpdate 时间窗**后，按”每张叶证只留 thisUpdate 最新”
+的规则持久化存储；网关在 TLS 握手时凭**叶证 SHA-256 指纹**取回原始 DER——只有
+最新记录状态为 **good 且尚未到期**才发件，较新的 revoked/unknown 一入库即停发，
+到期即停发，重启后记录与到期时间原样恢复。
+
 - 运行时**不访问任何网络服务**，唯一的外部进程是本机 `openssl verify`。
 - 交叉签名证书（同名同公钥、不同签发者/签名）按**不同证书节点**分别参与搜索。
-- 组判定完全以 OpenSSL CLI 对“返回的同一份链 PEM”的核验结果为准，且只信任该组
+- 组判定完全以 OpenSSL CLI 对”返回的同一份链 PEM”的核验结果为准，且只信任该组
   给定的根（显式关闭系统默认 CA）。
+- OCSP 验签（签发关系 → CertID → CA 签名 → 时间窗）在**存储锁之外**完成：
+  验签期间取件照常；提交与落盘只在极短的临界区内串行化。
 
 ---
 
@@ -25,10 +34,31 @@ docker compose up --build
 
 `docker-compose.yml` 把容器 8000 端口映射到宿主 **8080**。镜像基于
 `python:3.12-slim`，安装 `openssl` CLI 与 `requirements.txt` 中的依赖，内置
-健康检查与 `/tmp` 临时卷。
+健康检查与 `/tmp` 临时卷；OCSP 装订记录写入命名卷 `ocsp-data`
+（容器内 `/data/ocsp-store`，由 `OCSP_STORE_DIR` 指定），**容器重启后记录与
+到期时间原样恢复**。
 
 在 `/docs` 页面：找到 **POST /api/v1/chain/plan** → **Try it out** → 粘贴请求
 JSON → **Execute**。
+
+### 用自带 OCSP 夹具试装订（/docs 演示）
+
+```bash
+# 1) 生成演示 PKI（直签 CA + 叶证）与各类 OCSP 响应/payload
+python3 scripts/make_ocsp_fixtures.py test-work/ocsp
+
+# 2) /docs 里打开 POST /api/v1/ocsp/staples → Try it out，
+#    粘贴 test-work/ocsp/payload_good.json → Execute（201）
+#    再依次试 payload_revoked.json（入库即停发）、payload_bad_sig.json（400）等
+
+# 3) 网关取件（指纹见 POST 响应的 leaf_sha256；或命令行计算）
+FP=$(openssl x509 -in test-work/ocsp/leaf.pem -outform DER | sha256sum | cut -d' ' -f1)
+curl -sS -OJ http://localhost:8080/api/v1/ocsp/staples/$FP     # 200 + 原始 DER
+curl -sS -D - http://localhost:8080/api/v1/ocsp/staples/$FP    # X-OCSP-* 元数据头
+
+# 4) 端到端自测（自动起停服务、含并发补交/到期停发/重启恢复）
+python3 scripts/ocsp_selftest.py
+```
 
 ### 用自带 PKI 夹具试配（含交叉签名场景）
 
@@ -101,7 +131,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
   - `individually_configurable`：该组在其有效限额（组级 `max_chain_bytes` 或共享
     限额）内是否能配成；为真时给出 `chain`、`chain_der_bytes`、
     `selected_certificates` 与该组 OpenSSL 核验明细；
-  - `within_shared_limit`：该组最优链是否也满足**共享限额**（回答“同一限额内能否
+  - `within_shared_limit`：该组最优链是否也满足**共享限额**（回答”同一限额内能否
     单独配成”）；
   - 失败时 `failure.code` 为 `CHAIN_EXCEEDS_LIMIT`（附无上限最小字节）、
     `NO_VERIFIABLE_CHAIN`（根不匹配/过期/域名或用途不符等）或
@@ -110,7 +140,76 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ---
 
-## 3. 配链算法与 OpenSSL 核验
+## 3. OCSP 装订 API（两个离线端点）
+
+### `POST /api/v1/ocsp/staples` —— 值班员提交/补交
+
+请求体（JSON）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `leaf_certificate` | string | 配链用的叶证书 PEM，恰为一张 |
+| `issuer_certificate` | string | 叶证**直签 CA** 的 PEM，恰为一张 |
+| `ocsp_response_der` | string | 单证书 OCSP 响应 DER 的 base64（允许空白/换行，≤100 KB） |
+
+**核验链（全部通过才入库，任一失败原记录不动）**：
+
+1. **签发关系**：`leaf.issuer == CA.subject`（DER Name 精确相等）且 CA 公钥能验过
+   叶证签名，否则 `400 ISSUANCE_MISMATCH`；
+2. **响应封套**：`responseStatus == successful`（否则 `400 OCSP_RESPONSE_STATUS`），
+   且**恰含一个 SingleResponse**（多响应 `400 OCSP_MULTI_RESPONSE`）；
+3. **CertID**：序列号、`issuerNameHash`（CA subject DER 的哈希）、
+   `issuerKeyHash`（CA subjectPublicKey 位串的哈希）三者都与叶证/CA 对匹配，
+   否则 `400 CERTID_MISMATCH`；
+4. **直签 CA 签名**：响应签名必须能被提交的直签 CA 公钥验过
+   （RSA PKCS#1 v1.5 / ECDSA / Ed25519 / Ed448；不接受委托响应人证书），
+   否则 `400 OCSP_SIGNATURE_INVALID`；
+5. **时间窗**：只收 `thisUpdate <= now < nextUpdate` 的响应
+   （未到：`400 OCSP_NOT_YET_VALID`；已过：`400 OCSP_EXPIRED`；
+   **无 nextUpdate 一律拒收** `400 OCSP_NO_NEXT_UPDATE`——网关必须能在确定时刻
+   停发）。
+
+**入库规则（按叶证 SHA-256 指纹分桶，thisUpdate 最新者胜）**：
+
+- 首次入库 → `201`，`outcome=stored_new`；
+- thisUpdate **更新** → 原子替换（先落盘后换内存）→ `200`，
+  `outcome=replaced_with_newer`；
+- thisUpdate **相同**且 DER 逐字节一致（原样重传）→ `200`，
+  `outcome=duplicate_identical`，幂等不重写；
+- thisUpdate **相同**但字节不同 → `409 THIS_UPDATE_CONFLICT`，保留原记录；
+- thisUpdate **更旧**（哪怕验签全过、提交更晚）→ `409 STALE_THIS_UPDATE`，
+  **不得覆盖**新记录；
+- 验签失败或落盘失败（`500 STORE_WRITE_FAILED`）→ **原记录保留**。
+
+成功响应体含 `record`（状态、this/nextUpdate、序列号、responder、DER 哈希等）
+与 `verification`（逐项核验结果、算法、验签时刻）。
+
+### `GET /api/v1/ocsp/staples/{leaf_sha256}` —— 网关取件
+
+- 指纹 = 叶证 DER 的 SHA-256（64 位十六进制，大小写均可；非法 →
+  `400 INVALID_FINGERPRINT`）；
+- 最新记录 **good 且 now < nextUpdate** → `200`，`Content-Type:
+  application/ocsp-response`，**原始 DER** 字节，并附 `X-OCSP-Leaf-SHA256 /
+  X-OCSP-Cert-Status / X-OCSP-This-Update / X-OCSP-Next-Update /
+  X-OCSP-DER-SHA256` 元数据头；
+- 无记录 → `404 STAPLE_NOT_FOUND`；
+- 最新记录为 revoked → `409 STAPLE_REVOKED`；unknown → `409 STAPLE_UNKNOWN`
+  （**一入库即停发**，即使旧 good 响应仍在有效期内——因为它已被取代）；
+- 已过 nextUpdate → `409 STAPLE_EXPIRED`（**到期停发**，每次取件实时判定）。
+
+### 并发与持久化语义
+
+- **验签期间可照常取件**：签发关系/CertID/签名/时间窗核验不持锁；只有
+  “比较 thisUpdate + 落盘 + 换内存”的临界区串行化（毫秒级）。
+- 每张叶证一个 JSON 记录文件（`OCSP_STORE_DIR/<指纹>.json`），
+  `tempfile + fsync + os.replace` 原子写入；写失败内存不动，原记录保留。
+- 重启时从该目录恢复全部记录与到期时间（epoch 秒精确保存）；损坏文件跳过并
+  告警，不影响其余记录。
+- Docker Compose 下该目录在命名卷 `ocsp-data` 上，容器重建不丢记录。
+
+---
+
+## 4. 配链算法与 OpenSSL 核验
 
 1. **解析与节点身份**：用 `cryptography` 解析全部 PEM/DER；每张证书以其
    DER 的 SHA-256 为唯一身份。同名同公钥的交叉证书 DER 不同 → 搜索图中是
@@ -157,7 +256,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ---
 
-## 4. 自测：交叉签名与“各组有解却无共同链”
+## 5. 自测：交叉签名与“各组有解却无共同链”
 
 ### 夹具拓扑（`scripts/make_fixtures.sh`，全部用 OpenSSL 生成）
 
@@ -215,33 +314,70 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 （脚本会自行生成夹具到 `test-work/selftest-pki/` 并写出
 `selftest-report.txt` 与可粘贴的 `request-*.json`）。
 
+### OCSP 装订端到端自测 `scripts/ocsp_selftest.py`
+
+自带服务管理模式（默认）：自动挑选空闲端口、以独立 `OCSP_STORE_DIR` 启动
+uvicorn、跑完后关停；`--base-url URL` 则改为打已在运行的服务（此时跳过
+重启恢复用例）。夹具由 `scripts/make_ocsp_fixtures.py` 现场生成（专用 CA +
+叶证 + 各类 OCSP 响应，多响应 DER 用 OpenSSL CLI 构造）。
+
+最近一次在本仓库环境的运行结果：
+
+```
+== RESULT: 53 passed, 0 failed, 53 total ==   （含重启恢复）
+== RESULT: 46 passed, 0 failed, 46 total ==   （--base-url 模式，跳过重启用例）
+```
+
+覆盖要点：
+
+- 提交→核验→入库→按指纹取回**逐字节一致**的 DER 与 `X-OCSP-*` 元数据头；
+- 原样重传幂等（`duplicate_identical`）；同 thisUpdate 不同字节 → 409 冲突；
+  旧 thisUpdate → 409  stale，**新记录不被覆盖**；
+- 负路径矩阵：错误 CA（签发关系）、幽灵序列号/他证响应（CertID）、他钥签名、
+  非 successful、多 SingleResponse、未生效/已过期/无 nextUpdate、坏 base64、
+  坏 DER、坏 PEM、缺字段 422——**每次失败后原记录逐字节还在**；
+- 较新 revoked/unknown **入库即停发**（409），更新的 good 恢复发件；
+- **到期停发**：nextUpdate 仅数秒的响应，到期前 200、到期后 409 STAPLE_EXPIRED；
+- **并发补交**：24 线程提交递增 thisUpdate（乱序到达）+ 4 线程并发取件——
+  最终记录必为 thisUpdate 最大者，取件全程 200 且只能是已入库的 DER；
+  8 线程同时原样重传同一响应 → 恰好 1 个入库、7 个幂等接受；
+- **重启恢复**：关停后以同一存储目录重启，good 记录继续发件、已过期记录
+  仍以原 nextUpdate 判停发，健康检查报告恢复条数。
+
+复现：`python3 scripts/ocsp_selftest.py`（报告写入
+`test-work/ocsp-selftest/ocsp-selftest-report.txt`）。
+
 ---
 
-## 5. 仓库结构
+## 6. 仓库结构
 
 ```
 Dockerfile              # python:3.12-slim + openssl + 依赖
-docker-compose.yml      # 8080:8000、健康检查、/tmp tmpfs
+docker-compose.yml      # 8080:8000、健康检查、/tmp tmpfs、ocsp-data 命名卷（OCSP 持久化）
 requirements.txt        # fastapi/uvicorn/pydantic/cryptography 固定版本
 .dockerignore
 app/
   main.py               # FastAPI、离线 /docs（内置 Swagger 资源）、路由、异常处理
-  schemas.py            # 请求/响应 Pydantic 模型与校验
+  schemas.py            # 请求/响应 Pydantic 模型与校验（配链 + OCSP）
   certstore.py          # PEM 拆分/解析、证书元数据、签发边图、时间/域名归一
   openssl_verify.py     # openssl verify 子进程封装（隔离信任、缓存、审计）
   planner.py            # 按 DER 字节最小的 best-first 链搜索
-  service.py            # 编排：解析→共同搜索→逐组评估→响应组装
+  service.py            # 配链编排：解析→共同搜索→逐组评估→响应组装
+  ocsp_staple.py        # OCSP 验签（签发关系/CertID/CA 签名/时间窗）+ 持久化存储
   static/swagger/       # 内置 Swagger UI 5.x 资源（离线 /docs）
 scripts/
   make_fixtures.sh      # OpenSSL 生成交叉签名/无共同链两套 PKI
-  payload_from_fixtures.py  # 生成可粘贴 /docs 的请求 JSON
-  selftest.py           # 55 项端到端自测 + 独立暴力 OpenSSL 预言机
+  payload_from_fixtures.py  # 生成可粘贴 /docs 的配链请求 JSON
+  selftest.py           # 55 项配链端到端自测 + 独立暴力 OpenSSL 预言机
+  make_ocsp_fixtures.py # 生成 OCSP 演示 PKI/响应/payload（可被自测复用）
+  ocsp_selftest.py      # 53 项 OCSP 端到端自测（并发补交/到期停发/重启恢复）
 test-work/              # （gitignore）生成的夹具、请求体与报告
+data/                   # （gitignore）本地运行时的默认 OCSP 存储目录
 ```
 
 ---
 
-## 6. 交付核对：已实现 / 已验证 / 待完成
+## 7. 交付核对：已实现 / 已验证 / 待完成
 
 ### 已实现
 
@@ -254,8 +390,20 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
 - 每组都用 OpenSSL CLI 核验**同一份返回链**，只信任该组根，覆盖启用时刻有效性、
   `sslserver` 用途与域名；响应带完整命令与输出供审计。
 - 无共同链时逐组给出“同一限额内能否单独配成”、最小链/大小或超限/不可核验诊断。
-- Dockerfile + Docker Compose（含 openssl、健康检查）、PKI 夹具脚本、
-  payload 助手、55 项端到端自测与独立预言机、本说明。
+- **OCSP 装订两个离线 API**：`POST /api/v1/ocsp/staples`（提交/补交）与
+  `GET /api/v1/ocsp/staples/{leaf_sha256}`（网关取原始 DER）。
+- OCSP 核验链：叶证↔直签 CA 签发关系（名称 + 签名）、响应封套（successful、
+  恰一个 SingleResponse）、CertID（序列号 + issuerNameHash + issuerKeyHash）、
+  **直签 CA 签名**、时间窗（只收 `thisUpdate <= now < nextUpdate`，无
+  nextUpdate 拒收）；全部失败路径保留原记录。
+- 按叶证指纹分桶的 **thisUpdate 最新者胜**存储：更新的替换、相同的只收原样
+  重传（幂等）、更旧的 409 不覆盖；落盘先成功后换内存，写失败原记录不动。
+- 验签在存储锁之外执行（**验签期间可照常取件**）；取件只认最新记录
+  good 且未到期，revoked/unknown 一入库即停发，到期实时停发。
+- 每叶证一个 JSON 记录文件原子落盘（`OCSP_STORE_DIR`），**重启后恢复原记录与
+  到期时间**；Compose 下记录在 `ocsp-data` 命名卷。
+- Dockerfile + Docker Compose（含 openssl、健康检查、OCSP 卷）、两套 PKI/OCSP
+  夹具脚本、payload 助手、55 项配链自测 + 53 项 OCSP 自测（含并发与重启）、本说明。
 
 ### 已验证（本工作环境实测）
 
@@ -265,17 +413,31 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
 - 系统 OpenSSL 3.0.22 下，手工矩阵确认：`L+A+C` 与 `L+B+D` 对旧/新两组
   严格隔离核验均 `OK`；`L+A` 仅旧组、`L+B` 仅新组；2030 时刻报过期、
   错误域名报 `hostname mismatch`。
-- `scripts/selftest.py` 对运行中的 HTTP 服务 **55/55 全部通过**，且 API 的最优
-  大小/逐组大小与独立暴力枚举 + 直接 OpenSSL 核验的预言机完全一致。
-- `docker-compose.yml` 通过 YAML 解析与配置核对；Python 文件均通过编译/导入。
+- `scripts/selftest.py` 对运行中的 HTTP 服务 **55/55 全部通过**（改动后回归），
+  且 API 的最优大小/逐组大小与独立暴力枚举 + 直接 OpenSSL 核验的预言机完全一致。
+- `scripts/ocsp_selftest.py` 自管理模式 **53/53 全部通过**、`--base-url` 模式
+  **46/46 全部通过**（该模式按设计跳过重启用例）：覆盖提交/取件字节一致、
+  幂等重传、同 thisUpdate 冲突、旧响应不覆盖、全部验签负路径、revoked/unknown
+  入库即停发、到期实时停发、24 线程并发补交 + 并发取件、8 线程并发重传、
+  重启后记录与到期时间恢复。
+- `docker-compose.yml` 通过 YAML 解析与配置核对（含 `ocsp-data` 卷与
+  `OCSP_STORE_DIR`）；Python 文件均通过编译/导入。
 
 ### 待完成 / 已知限制
 
 - **本沙箱没有 Docker 运行时**（无 `docker`/`podman` 二进制与 daemon、非 root），
   因此 `docker compose up --build` 未在本机实际执行；镜像与编排已按标准方式编写、
   依赖版本与实测一致，请在有 Docker 的环境执行一次
-  `docker compose up --build` 并跑 `python3 scripts/selftest.py --base-url http://localhost:8080`
-  做容器化验收。
+  `docker compose up --build`，并跑
+  `python3 scripts/selftest.py --base-url http://localhost:8080` 与
+  `python3 scripts/ocsp_selftest.py --base-url http://localhost:8080`
+  做容器化验收（另可用 `docker compose restart` 复核命名卷上的记录恢复）。
+- OCSP 只接受**直签 CA 亲自签名**的响应（RFC 6960 的委托响应人
+  delegated responder 不在本口径内）；签名算法支持 RSA PKCS#1 v1.5、ECDSA、
+  Ed25519/Ed448（RSASSA-PSS 暂拒）；无 nextUpdate 的响应按口径拒收。
+- 取件端点按“只认最新记录”口径工作：不提供历史记录列表/元数据查询端点
+  （记录元数据随 POST 响应与 GET 错误详情的 `record` 字段、以及 200 响应的
+  `X-OCSP-*` 头暴露）。
 - 服务定位为离线内网/运维工具，**未内置鉴权与 TLS 监听**；生产部署应由网关/
   反向代理或网络策略限制访问。
 - 搜索设有 100,000 状态的安全阀，超出返回 `500 SEARCH_SPACE_TOO_LARGE`；

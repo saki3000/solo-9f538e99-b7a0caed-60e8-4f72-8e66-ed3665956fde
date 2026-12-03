@@ -3,16 +3,21 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: edge-chain-planner:1.0.0
+    image: edge-chain-planner:1.1.0
     container_name: edge-chain-planner
     # Host port 8080 -> container 8000; open http://localhost:8080/docs
     ports:
       - "8080:8000"
     environment:
       - OPENSSL_BIN=openssl
+      # OCSP staple records live under this directory and survive restarts.
+      - OCSP_STORE_DIR=/data/ocsp-store
     restart: unless-stopped
-    # Read-only root filesystem is fine: the app only writes temporary files
-    # under /tmp while running openssl verification.
+    volumes:
+      # Persistent OCSP staple records (restored after container restarts).
+      - ocsp-data:/data
+    # The app only writes temporary files under /tmp while running openssl
+    # verification; staple records go to the /data volume above.
     tmpfs:
       - /tmp:size=64m
     healthcheck:
@@ -21,3 +26,6 @@ services:
       timeout: 5s
       start_period: 8s
       retries: 5
+
+volumes:
+  ocsp-data:
